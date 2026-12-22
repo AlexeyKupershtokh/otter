@@ -286,6 +286,7 @@ func (c *cache[K, V]) atomicSet(
 	if live && c.withMaintenance && !old.HasExpired(nowNano) && old.CanSetValue() &&
 		(!c.withExpiration || entry.ExpiresAtNano >= old.ExpiresAt()) {
 		written := writeResult{
+			newWeight: weight,
 			// the old entry is live: an expired one is replaced
 			cause:     CauseReplacement,
 			inPlace:   true,
@@ -312,7 +313,7 @@ func (c *cache[K, V]) atomicSet(
 	}
 
 	n := c.newNode(key, value, weight, entry.ExpiresAtNano, entry.RefreshableAtNano, live && c.withMaintenance)
-	written := writeResult{expiresAt: entry.ExpiresAtNano}
+	written := writeResult{newWeight: weight, expiresAt: entry.ExpiresAtNano}
 	if old != nil {
 		written.cause = removalCause(live, CauseReplacement)
 		c.retire(old, oldValue, written.cause)
@@ -344,6 +345,9 @@ type writeResult struct {
 	// reconcile reports a changed weight of an in-place update, which the policies cannot pick up
 	// from an access.
 	reconcile bool
+	// newWeight is captured under the bucket lock. An in-place update can change it
+	// before a snapshot load accounts for the restored entry.
+	newWeight uint32
 	// expiresAt is the expiration time a write gave the new value. Once the lock is released,
 	// another write can update the node again, so it is not read back from the node.
 	expiresAt int64

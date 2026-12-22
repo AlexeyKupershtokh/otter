@@ -378,7 +378,8 @@ func (c *cache[K, V]) afterRead(got node.Node, recordHit bool) {
 //
 // If the specified key is already associated with a value, then it returns existing value and false.
 func (c *cache[K, V]) Set(key K, value V) (V, bool) {
-	return c.set(key, value, false)
+	v, inserted, _ := c.set(key, value, false)
+	return v, inserted
 }
 
 // SetIfAbsent if the specified key is not already associated with a value associates it with the given value.
@@ -387,7 +388,8 @@ func (c *cache[K, V]) Set(key K, value V) (V, bool) {
 //
 // If the specified key is already associated with a value, then it returns existing value and false.
 func (c *cache[K, V]) SetIfAbsent(key K, value V) (V, bool) {
-	return c.set(key, value, true)
+	v, inserted, _ := c.set(key, value, true)
+	return v, inserted
 }
 
 // calcExpiresAtAfterRead moves the deadline of n as ExpireAfterRead asks for the entry with the
@@ -527,7 +529,7 @@ func (c *cache[K, V]) setRefreshableAt(key K, deadline func(nowNano int64) int64
 	})
 }
 
-func (c *cache[K, V]) set(key K, value V, onlyIfAbsent bool) (V, bool) {
+func (c *cache[K, V]) set(key K, value V, onlyIfAbsent bool) (V, bool, uint32) {
 	m := c.mutate(key, fromCaller, func(prev previous[K, V]) (mutationOp, V) {
 		if onlyIfAbsent && prev.live {
 			if c.withReadExpiry {
@@ -540,12 +542,13 @@ func (c *cache[K, V]) set(key K, value V, onlyIfAbsent bool) (V, bool) {
 	c.publish(m)
 	// An expired entry that is still in the table is absent, as for reads.
 	if !m.live {
-		return value, true
+		return value, true, m.newWeight
 	}
 	if onlyIfAbsent {
 		c.afterRead(m.node, false)
+		return m.value, false, m.weight
 	}
-	return m.value, false
+	return m.value, false, m.newWeight
 }
 
 // Compute either sets the computed new value for the key,
