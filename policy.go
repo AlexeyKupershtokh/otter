@@ -401,6 +401,9 @@ func (p *policy[K]) evictFromMain(candidate node.Node) {
 	victimQueue := node.InMainProbationQueue
 	candidateQueue := node.InMainProbationQueue
 	victim := p.probation.Head()
+	// The sketch is stable throughout this walk. Several candidates can lose to the same victim.
+	var lastVictim node.Node
+	var victimFreq uint64
 	for p.weightedSize > p.maximum {
 		// Search the admission window for additional candidates
 		if candidate == nil && candidateQueue == node.InMainProbationQueue {
@@ -477,7 +480,11 @@ func (p *policy[K]) evictFromMain(candidate node.Node) {
 		}
 
 		// Evict the entry with the lowest frequency
-		if p.admit(p.keyOf(candidate), p.keyOf(victim)) {
+		if victim != lastVictim {
+			victimFreq = p.sketch.frequency(p.keyOf(victim))
+			lastVictim = victim
+		}
+		if p.admit(p.sketch.frequency(p.keyOf(candidate)), victimFreq) {
 			evict := victim
 			victim = victim.Next()
 			p.evictNode(evict)
@@ -518,9 +525,7 @@ func (p *policy[K]) compareFrequency(a, b node.Node) int {
 	return cmp.Compare(p.sketch.frequency(p.keyOf(a)), p.sketch.frequency(p.keyOf(b)))
 }
 
-func (p *policy[K]) admit(candidateKey, victimKey K) bool {
-	victimFreq := p.sketch.frequency(victimKey)
-	candidateFreq := p.sketch.frequency(candidateKey)
+func (p *policy[K]) admit(candidateFreq, victimFreq uint64) bool {
 	if candidateFreq > victimFreq {
 		return true
 	}
