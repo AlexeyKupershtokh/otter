@@ -1990,11 +1990,11 @@ func (c *cache[K, V]) invalidateAllLocked() []node.Node {
 		c.readMaintenanceTime()
 		c.readBuffer.DrainTo(func(n node.Node) {})
 		for {
-			t := c.writeBuffer.TryPop()
-			if t == nil {
+			t, ok := c.writeBuffer.TryPop()
+			if !ok {
 				break
 			}
-			c.runTask(t)
+			c.runTask(&t)
 		}
 	}
 	// Discard all entries, falling back to one-by-one to avoid excessive lock hold times
@@ -2057,7 +2057,7 @@ func (c *cache[K, V]) afterWriteTask(t *task) {
 		}
 	}()
 	for i := 0; i < writeBufferRetries; i++ {
-		if c.writeBuffer.TryPush(t) {
+		if c.writeBuffer.TryPush(*t) {
 			pushed = true
 			c.scheduleAfterWrite()
 			return
@@ -2235,11 +2235,11 @@ func (c *cache[K, V]) drainWriteBuffer() {
 	}
 
 	for i := uint32(0); i <= maxWriteBufferSize; i++ {
-		t := c.writeBuffer.TryPop()
-		if t == nil {
+		t, ok := c.writeBuffer.TryPop()
+		if !ok {
 			return
 		}
-		c.runTask(t)
+		c.runTask(&t)
 	}
 	c.drainStatus.Store(processingToRequired)
 }
@@ -2317,9 +2317,7 @@ func (c *cache[K, V]) climb() {
 	c.evictionPolicy.climb()
 }
 
-// newTask allocates a task. Tasks are not pooled: writers on every P would take them and
-// maintenance on one P would return them, so writers would mostly steal from the pool of that P,
-// which costs more than the allocation.
+// newTask builds a task that the write buffer copies into a slot.
 func newTask(n, old node.Node, writeReason reason) *task {
 	return &task{
 		n:           node.PointerOf(n),

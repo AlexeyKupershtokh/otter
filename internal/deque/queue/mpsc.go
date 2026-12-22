@@ -16,22 +16,33 @@ package queue
 
 import (
 	"fmt"
-	"math"
 	"sync/atomic"
-	"unsafe"
 
 	"github.com/maypok86/otter/v2/internal/xmath"
 	"github.com/maypok86/otter/v2/internal/xruntime"
 )
 
-type buffer struct {
-	data []unsafe.Pointer
+const (
+	slotEmpty uint32 = iota
+	slotReady
+	slotJump
+)
+
+// A producer owns a slot after claiming its index. It publishes the value
+// with state.Store. Only the consumer reads it and releases the slot by
+// advancing consumerIndex after clearing the value.
+type slot[T any] struct {
+	value T
+	state atomic.Uint32
 }
 
-func newBuffer(capacity uint64) *buffer {
-	return &buffer{
-		data: make([]unsafe.Pointer, capacity),
-	}
+type buffer[T any] struct {
+	data []slot[T]
+	next *buffer[T]
+}
+
+func newBuffer[T any](capacity uint64) *buffer[T] {
+	return &buffer[T]{data: make([]slot[T], capacity)}
 }
 
 // MPSC is an MPSC array queue which starts at initialCapacity and grows to maxCapacity in
@@ -41,15 +52,14 @@ func newBuffer(capacity uint64) *buffer {
 type MPSC[T any] struct {
 	producerIndex    atomic.Uint64
 	_                [xruntime.CacheLineSize - 8]byte
-	consumerBuffer   atomic.Pointer[buffer]
+	consumerBuffer   atomic.Pointer[buffer[T]]
 	consumerIndex    atomic.Uint64
 	consumerMask     atomic.Uint64
 	_                [xruntime.CacheLineSize - 8*3]byte
-	producerBuffer   atomic.Pointer[buffer]
+	producerBuffer   atomic.Pointer[buffer[T]]
 	producerLimit    atomic.Uint64
 	producerMask     atomic.Uint64
 	_                [xruntime.CacheLineSize - 8*2]byte
-	jump             unsafe.Pointer
 	maxQueueCapacity uint64
 }
 
@@ -73,13 +83,10 @@ func NewMPSC[T any](initialCapacity, maxCapacity uint32) *MPSC[T] {
 	}
 
 	mask := uint64((p2initialCapacity - 1) << 1)
-	buffer := newBuffer(uint64(p2initialCapacity) + 1)
+	buffer := newBuffer[T](uint64(p2initialCapacity))
 
-	var zero T
 	q := &MPSC[T]{
 		maxQueueCapacity: uint64(p2maxCapacity) << 1,
-		//nolint:gosec // it's ok
-		jump: unsafe.Pointer(&zero),
 	}
 	q.consumerBuffer.Store(buffer)
 	q.consumerMask.Store(mask)
@@ -90,14 +97,13 @@ func NewMPSC[T any](initialCapacity, maxCapacity uint32) *MPSC[T] {
 	return q
 }
 
-func (m *MPSC[T]) getNextBufferSize(buffer *buffer) uint64 {
+func (m *MPSC[T]) getNextBufferSize(buffer *buffer[T]) uint64 {
 	maxSize := m.maxQueueCapacity / 2
 	bufferLength := uint64(len(buffer.data))
-	if maxSize < bufferLength {
-		panic(fmt.Sprintf("maxSize should be >= bufferLength. maxSize = %d, bufferLength = %d", maxSize, bufferLength))
+	if maxSize <= bufferLength {
+		panic(fmt.Sprintf("maxSize should be > bufferLength. maxSize = %d, bufferLength = %d", maxSize, bufferLength))
 	}
-	newSize := 2 * (bufferLength - 1)
-	return newSize + 1
+	return 2 * bufferLength
 }
 
 func (m *MPSC[T]) getCurrentBufferCapacity(mask uint64) uint64 {
@@ -116,11 +122,12 @@ func (m *MPSC[T]) capacity() int {
 	return int(m.maxQueueCapacity / 2)
 }
 
-func (m *MPSC[T]) TryPush(t *T) bool {
+// TryPush copies t into the queue if there is room. T must be safe to copy.
+func (m *MPSC[T]) TryPush(t T) bool {
 	var (
 		mask   uint64
 		pIndex uint64
-		buffer *buffer
+		buffer *buffer[T]
 	)
 
 	for {
@@ -159,8 +166,9 @@ func (m *MPSC[T]) TryPush(t *T) bool {
 	}
 
 	offset := modifiedCalcElementOffset(pIndex, mask)
-	//nolint:gosec // it's ok
-	atomic.StorePointer(&buffer.data[offset], unsafe.Pointer(t))
+	s := &buffer.data[offset]
+	s.value = t
+	s.state.Store(slotReady)
 	return true
 }
 
@@ -187,31 +195,37 @@ func (m *MPSC[T]) pushSlowPath(mask, pIndex, producerLimit uint64) uint8 {
 	return result
 }
 
-func (m *MPSC[T]) TryPop() *T {
-	buffer := m.consumerBuffer.Load()
+// TryPop copies the next value out before the producer can reuse the slot.
+func (m *MPSC[T]) TryPop() (T, bool) {
+	b := m.consumerBuffer.Load()
 	index := m.consumerIndex.Load()
 	mask := m.consumerMask.Load()
-
-	offset := modifiedCalcElementOffset(index, mask)
-	v := atomic.LoadPointer(&buffer.data[offset])
-	if v == nil {
+	s := &b.data[modifiedCalcElementOffset(index, mask)]
+	state := s.state.Load()
+	var zero T
+	if state == slotEmpty {
 		if index == m.producerIndex.Load() {
-			return nil
+			return zero, false
 		}
-		v = atomic.LoadPointer(&buffer.data[offset])
-		for v == nil {
-			v = atomic.LoadPointer(&buffer.data[offset])
+		// The producer has reserved the index but has not published yet.
+		for state == slotEmpty {
+			state = s.state.Load()
 		}
 	}
-	if v == m.jump {
-		nextBuffer := m.getNextBuffer(buffer, mask)
-		return m.newBufferTryPush(nextBuffer, index)
+	if state == slotJump {
+		// The jump publishes both the link and the first value in the new buffer.
+		b = b.next
+		m.consumerBuffer.Store(b)
+		mask = uint64(len(b.data)-1) << 1
+		m.consumerMask.Store(mask)
+		s = &b.data[modifiedCalcElementOffset(index, mask)]
 	}
 
-	atomic.StorePointer(&buffer.data[offset], nil)
+	value := s.value
+	s.value = zero
+	s.state.Store(slotEmpty)
 	m.consumerIndex.Store(index + 2)
-
-	return (*T)(v)
+	return value, true
 }
 
 func (m *MPSC[T]) Size() uint64 {
@@ -244,50 +258,19 @@ func (m *MPSC[T]) IsEmpty() bool {
 	return m.consumerIndex.Load() == m.producerIndex.Load()
 }
 
-func (m *MPSC[T]) getNextBuffer(b *buffer, mask uint64) *buffer {
-	nextBufferOffset := nextArrayOffset(mask)
-	nextBuffer := (*buffer)(atomic.LoadPointer(&b.data[nextBufferOffset]))
-	atomic.StorePointer(&b.data[nextBufferOffset], nil)
-	if nextBuffer == nil {
-		panic("nextBuffer should be != nil")
-	}
-	return nextBuffer
-}
-
-func (m *MPSC[T]) newBufferTryPush(b *buffer, index uint64) *T {
-	offsetInNew := m.newBufferAndOffset(b, index)
-	v := atomic.LoadPointer(&b.data[offsetInNew])
-	if v == nil {
-		panic("new buffer must have at least one element")
-	}
-	atomic.StorePointer(&b.data[offsetInNew], nil)
-	m.consumerIndex.Store(index + 2)
-	return (*T)(v)
-}
-
-func (m *MPSC[T]) newBufferAndOffset(b *buffer, index uint64) uint64 {
-	m.consumerBuffer.Store(b)
-	//nolint:gosec // there's no overflow
-	mask := uint64(len(b.data)-2) << 1
-	m.consumerMask.Store(mask)
-	return modifiedCalcElementOffset(index, mask)
-}
-
-func (m *MPSC[T]) resize(oldMask uint64, oldBuffer *buffer, pIndex uint64, t *T) {
+func (m *MPSC[T]) resize(oldMask uint64, oldBuffer *buffer[T], pIndex uint64, t T) {
 	newBufferLength := m.getNextBufferSize(oldBuffer)
-	newBuffer := newBuffer(newBufferLength)
+	newBuffer := newBuffer[T](newBufferLength)
 
 	m.producerBuffer.Store(newBuffer)
-	newMask := (newBufferLength - 2) << 1
+	newMask := (newBufferLength - 1) << 1
 	m.producerMask.Store(newMask)
 
 	offsetInOld := modifiedCalcElementOffset(pIndex, oldMask)
 	offsetInNew := modifiedCalcElementOffset(pIndex, newMask)
 
-	//nolint:gosec // it's ok
-	atomic.StorePointer(&newBuffer.data[offsetInNew], unsafe.Pointer(t)) // element in new array
-	//nolint:gosec // it's ok
-	atomic.StorePointer(&oldBuffer.data[nextArrayOffset(oldMask)], unsafe.Pointer(newBuffer)) // buffer linked
+	newBuffer.data[offsetInNew].value = t
+	oldBuffer.next = newBuffer
 
 	cIndex := m.consumerIndex.Load()
 	availableInQueue := m.availableInQueue(pIndex, cIndex)
@@ -305,11 +288,7 @@ func (m *MPSC[T]) resize(oldMask uint64, oldBuffer *buffer, pIndex uint64, t *T)
 	// INDEX visible before ELEMENT, consistent with consumer expectation
 
 	// make resize visible to consumer
-	atomic.StorePointer(&oldBuffer.data[offsetInOld], m.jump)
-}
-
-func nextArrayOffset(mask uint64) uint64 {
-	return modifiedCalcElementOffset(mask+2, math.MaxUint64)
+	oldBuffer.data[offsetInOld].state.Store(slotJump)
 }
 
 // This method assumes index is actually (index << 1) because lower bit is used for resize. This

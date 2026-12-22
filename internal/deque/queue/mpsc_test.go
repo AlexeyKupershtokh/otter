@@ -51,14 +51,10 @@ var getQueue = map[queueType]func() *MPSC[int]{
 	},
 }
 
-func ptr[T any](t T) *T {
-	return &t
-}
-
 func newPopulated(size int) *MPSC[int] {
 	m := NewMPSC[int](4, fullSize)
 	for i := 0; i < size; i++ {
-		m.TryPush(&i)
+		m.TryPush(i)
 	}
 	return m
 }
@@ -111,7 +107,7 @@ func TestMPSC_Basic(t *testing.T) {
 			name:  "tryPush_whenEmpty",
 			qType: empty,
 			do: func(t *testing.T, m *MPSC[int]) {
-				require.True(t, m.TryPush(ptr(1)))
+				require.True(t, m.TryPush(1))
 				require.Equal(t, uint64(1), m.Size())
 			},
 		},
@@ -119,7 +115,7 @@ func TestMPSC_Basic(t *testing.T) {
 			name:  "tryPush_whenPopulated",
 			qType: populated,
 			do: func(t *testing.T, m *MPSC[int]) {
-				require.True(t, m.TryPush(ptr(1)))
+				require.True(t, m.TryPush(1))
 				require.Equal(t, uint64(populatedSize+1), m.Size())
 			},
 		},
@@ -127,7 +123,7 @@ func TestMPSC_Basic(t *testing.T) {
 			name:  "tryPush_whenFull",
 			qType: full,
 			do: func(t *testing.T, m *MPSC[int]) {
-				require.False(t, m.TryPush(ptr(1)))
+				require.False(t, m.TryPush(1))
 				require.Equal(t, uint64(fullSize), m.Size())
 			},
 		},
@@ -135,14 +131,16 @@ func TestMPSC_Basic(t *testing.T) {
 			name:  "tryPop_whenEmpty",
 			qType: empty,
 			do: func(t *testing.T, m *MPSC[int]) {
-				require.Nil(t, m.TryPop())
+				_, ok := m.TryPop()
+				require.False(t, ok)
 			},
 		},
 		{
 			name:  "tryPop_whenPopulated",
 			qType: populated,
 			do: func(t *testing.T, m *MPSC[int]) {
-				require.NotNil(t, m.TryPop())
+				_, ok := m.TryPop()
+				require.True(t, ok)
 				require.Equal(t, uint64(populatedSize-1), m.Size())
 			},
 		},
@@ -150,7 +148,8 @@ func TestMPSC_Basic(t *testing.T) {
 			name:  "tryPop_whenFull",
 			qType: full,
 			do: func(t *testing.T, m *MPSC[int]) {
-				require.NotNil(t, m.TryPop())
+				_, ok := m.TryPop()
+				require.True(t, ok)
 				require.Equal(t, uint64(fullSize-1), m.Size())
 			},
 		},
@@ -158,7 +157,10 @@ func TestMPSC_Basic(t *testing.T) {
 			name:  "tryPop_toEmpty",
 			qType: full,
 			do: func(t *testing.T, m *MPSC[int]) {
-				for m.TryPop() != nil {
+				for {
+					if _, ok := m.TryPop(); !ok {
+						break
+					}
 				}
 				require.Equal(t, uint64(0), m.Size())
 				require.True(t, m.IsEmpty())
@@ -177,7 +179,7 @@ func TestMPSC_Basic(t *testing.T) {
 			qType: full,
 			do: func(t *testing.T, m *MPSC[int]) {
 				require.Panics(t, func() {
-					b := newBuffer(fullSize + 1)
+					b := newBuffer[int](fullSize)
 					m.getNextBufferSize(b)
 				})
 			},
@@ -220,7 +222,7 @@ func TestMPSC_Concurrency(t *testing.T) {
 					}
 
 					for i := 0; i < produce; i++ {
-						for !m.TryPush(ptr(i)) {
+						for !m.TryPush(i) {
 						}
 					}
 				}()
@@ -233,7 +235,10 @@ func TestMPSC_Concurrency(t *testing.T) {
 					}
 
 					for i := 0; i < produce; i++ {
-						for m.TryPop() == nil {
+						for {
+							if _, ok := m.TryPop(); ok {
+								break
+							}
 						}
 					}
 				}()
@@ -257,7 +262,7 @@ func TestMPSC_Concurrency(t *testing.T) {
 						defer wg.Done()
 
 						for i := 0; i < produce; i++ {
-							if m.TryPush(ptr(i)) {
+							if m.TryPush(i) {
 								count.Add(1)
 							}
 						}
@@ -287,7 +292,7 @@ func TestMPSC_Concurrency(t *testing.T) {
 						}
 
 						for i := 0; i < produce; i++ {
-							for !m.TryPush(ptr(i)) {
+							for !m.TryPush(i) {
 							}
 						}
 					}()
@@ -301,7 +306,10 @@ func TestMPSC_Concurrency(t *testing.T) {
 					}
 
 					for i := 0; i < numProducers*produce; i++ {
-						for m.TryPop() == nil {
+						for {
+							if _, ok := m.TryPop(); ok {
+								break
+							}
 						}
 					}
 				}()
@@ -333,8 +341,7 @@ func hammerMPSCBlockingCalls(t *testing.T, gomaxprocs, numOps, numThreads int) {
 		go func(n int) {
 			startwg.Wait()
 			for j := n; j < numOps; j += numThreads {
-				p := ptr(j)
-				for !q.TryPush(p) {
+				for !q.TryPush(j) {
 				}
 			}
 		}(i)
@@ -346,9 +353,9 @@ func hammerMPSCBlockingCalls(t *testing.T, gomaxprocs, numOps, numThreads int) {
 		for i := 0; i < numOps; i++ {
 			var item int
 			for {
-				v := q.TryPop()
-				if v != nil {
-					item = *v
+				v, ok := q.TryPop()
+				if ok {
+					item = v
 					break
 				}
 			}
@@ -401,7 +408,7 @@ func TestMPSC_KeepsTheOrderOfEachProducer(t *testing.T) {
 					defer wg.Done()
 
 					for i := 0; i < perProducer; i++ {
-						it := &item{producer: p, seq: i}
+						it := item{producer: p, seq: i}
 						for !q.TryPush(it) {
 							runtime.Gosched()
 						}
@@ -412,8 +419,8 @@ func TestMPSC_KeepsTheOrderOfEachProducer(t *testing.T) {
 			next := make([]int, producers)
 			lastPop := time.Now()
 			for popped := 0; popped < producers*perProducer; {
-				it := q.TryPop()
-				if it == nil {
+				it, ok := q.TryPop()
+				if !ok {
 					if time.Since(lastPop) > 10*time.Second {
 						t.Fatalf("GOMAXPROCS=%d, maxCapacity=%d: no item for 10s after %d of %d",
 							procs, maxCapacity, popped, producers*perProducer)
@@ -431,9 +438,40 @@ func TestMPSC_KeepsTheOrderOfEachProducer(t *testing.T) {
 			}
 			wg.Wait()
 
-			require.Nil(t, q.TryPop())
+			_, ok := q.TryPop()
+			require.False(t, ok)
 			require.True(t, q.IsEmpty())
 			require.Equal(t, uint64(0), q.Size())
+		}
+	}
+}
+
+// TestMPSC_ReusesSlots checks both the first element after a resize and
+// subsequent wraps of the final buffer. Even a zero value is a real item.
+func TestMPSC_ReusesSlots(t *testing.T) {
+	t.Parallel()
+
+	type pair struct{ first, second *int }
+	q := NewMPSC[pair](2, 32)
+	for round := range 3 {
+		items := make([]pair, q.capacity())
+		for i := range items {
+			if i%2 == 0 {
+				items[i] = pair{&round, &i}
+			}
+			require.True(t, q.TryPush(items[i]))
+		}
+		require.False(t, q.TryPush(pair{}))
+		for i := range items {
+			got, ok := q.TryPop()
+			require.True(t, ok)
+			require.Same(t, items[i].first, got.first)
+			require.Same(t, items[i].second, got.second)
+		}
+		b := q.consumerBuffer.Load()
+		for i := range b.data {
+			require.Zero(t, b.data[i].value)
+			require.Equal(t, slotEmpty, b.data[i].state.Load())
 		}
 	}
 }
