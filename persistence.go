@@ -74,7 +74,8 @@ func LoadCacheFrom[K comparable, V any](c *Cache[K, V], r io.Reader) error {
 		if c.cache.withExpiration && entry.ExpiresAtNano <= nowNano {
 			continue
 		}
-		_, _, weight := c.cache.set(entry.Key, entry.Value, false)
+		m := c.cache.mutate(entry.Key, fromCaller, func(previous[K, V]) (mutationOp, V) { return opWrite, entry.Value })
+		c.cache.publish(m)
 		if c.cache.withExpiration && entry.ExpiresAtNano != unreachableExpiresAt {
 			c.cache.setExpiresAt(entry.Key, func(int64) int64 { return entry.ExpiresAtNano })
 		}
@@ -82,7 +83,7 @@ func LoadCacheFrom[K comparable, V any](c *Cache[K, V], r io.Reader) error {
 			c.cache.setRefreshableAt(entry.Key, func(int64) int64 { return entry.RefreshableAtNano })
 		}
 		savedSize += uint64(entry.Weight)
-		size += uint64(weight)
+		size += uint64(m.newWeight)
 
 		// only a cache with an eviction policy has anything to warm up
 		if !c.cache.withEviction {
