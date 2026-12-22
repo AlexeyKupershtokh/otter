@@ -297,7 +297,6 @@ func (g *group[K, V]) doCall(
 		}
 
 		c.err = err
-		c.isNotFound = errors.Is(err, ErrNotFound)
 		g.finish(c)
 	}()
 
@@ -305,8 +304,11 @@ func (g *group[K, V]) doCall(
 		ctx = context.WithoutCancel(ctx)
 	}
 	c.value, err = load(ctx, c.key)
-	returned = true
 	c.ownerCtxDone = ctx.Err() != nil
+	// Is and Unwrap are user code too. Run them under the defer so that a panic or
+	// Goexit still finishes the call and wakes its waiters.
+	c.isNotFound = errors.Is(err, ErrNotFound)
+	returned = true
 	return err
 }
 
