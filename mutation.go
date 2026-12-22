@@ -90,6 +90,9 @@ type mutation[K comparable, V any] struct {
 	op mutationOp
 	// from is where the mutation came from.
 	from origin
+	// newWeight is captured under the bucket lock. Another writer can change
+	// the node's weight before a snapshot load accounts for the restored entry.
+	newWeight uint32
 	// next is the key's node afterwards, or nil if it is absent. After an update in place it is
 	// previous.node.
 	next node.Node
@@ -139,7 +142,7 @@ func (c *cache[K, V]) mutate(
 		switch m.op {
 		case opWrite:
 			var n node.Node
-			n, m.writeResult = c.atomicSet(key, value, m.previous, from)
+			n, m.writeResult = c.atomicSet(key, value, &m)
 			return n
 		case opInvalidate:
 			if from == fromCaller {
@@ -249,7 +252,7 @@ func (c *cache[K, V]) afterWritePolicies(m mutation[K, V]) {
 // replaces the node with a boxed one, whose value lives behind an atomic pointer, so that later
 // updates of this (likely hot) key can be applied in place.
 //
-// prev is what mutate decided about the old entry: the kind of the write, and so the calculator
+// m.previous is what mutate decided about the old entry: the kind of the write, and so the calculator
 // it calls, the kind of a new node and the cause follow it, so that they agree with what the
 // caller was given (see removalCause). A deadline that a read has moved since is the read's,
 // unless it is before nowNano (see writeEntry). The choice to write in place reads old's deadline
@@ -257,15 +260,15 @@ func (c *cache[K, V]) afterWritePolicies(m mutation[K, V]) {
 func (c *cache[K, V]) atomicSet(
 	key K,
 	value V,
-	prev previous[K, V],
-	from origin,
+	m *mutation[K, V],
 ) (node.Node, writeResult) {
-	old, live, nowNano, oldValue := prev.node, prev.live, prev.nowNano, prev.value
+	old, live, nowNano, oldValue := m.node, m.live, m.nowNano, m.value
 	// The user's weigher and calculators run before anything is changed: if one of them panics,
 	// the write is not applied and the panic reaches the caller.
 	weight := c.weigher(key, value)
-	kind := newWriteKind(live, from == fromRefresh)
-	base := &prev
+	m.newWeight = weight
+	kind := newWriteKind(live, m.from == fromRefresh)
+	base := &m.previous
 	if kind == createWrite {
 		base = nil
 	}
@@ -280,7 +283,7 @@ func (c *cache[K, V]) atomicSet(
 	// The calls are cancelled before the new value is published: a refresh requested by a read
 	// that saw it must not join a call that this write cancels, which would discard the refresh.
 	// When the node is updated in place, superseded cannot tell such a call from a live one.
-	c.cancelCalls(key, from)
+	c.cancelCalls(key, m.from)
 
 	// in place only over a live entry whose deadline does not move earlier, see above
 	if live && c.withMaintenance && !old.HasExpired(nowNano) && old.CanSetValue() &&

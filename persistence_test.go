@@ -440,3 +440,26 @@ func TestSaveCacheToFile_Errors(t *testing.T) {
 		require.ErrorContains(t, err, "otter: create file")
 	})
 }
+
+// A restored entry is weighed by the destination exactly once, including an in-place update.
+func TestLoadCacheFrom_WeighOnce(t *testing.T) {
+	t.Parallel()
+	src := Must(&Options[int, int]{MaximumSize: 10})
+	src.Set(1, 3)
+	src.Set(2, 5)
+	var buf bytes.Buffer
+	require.NoError(t, SaveCacheTo(src, &buf))
+	calls := make(map[int]int)
+	dst := Must(&Options[int, int]{MaximumWeight: 100, Weigher: func(key, value int) uint32 {
+		calls[key]++
+		if value == 3 {
+			return 3
+		}
+		return 5
+	}, Executor: func(f func()) { f() }})
+	dst.Set(1, 5)
+	clear(calls)
+	require.NoError(t, LoadCacheFrom(dst, &buf))
+	require.Equal(t, map[int]int{1: 1, 2: 1}, calls)
+	require.Equal(t, uint64(8), dst.WeightedSize())
+}
