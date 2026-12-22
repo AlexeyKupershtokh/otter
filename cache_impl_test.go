@@ -1195,10 +1195,10 @@ func TestCache_Scheduler(t *testing.T) {
 
 		c.cache.drainStatus.Store(processingToIdle)
 		for i := uint32(0); i < maxWriteBufferSize; i++ {
-			c.cache.writeBuffer.TryPush(&task{writeReason: addReason})
+			c.cache.writeBuffer.TryPush(task{writeReason: addReason})
 		}
 
-		c.cache.afterWriteTask(nil)
+		c.cache.afterWriteTask(&task{writeReason: addReason})
 
 		require.Equal(t, idle, c.cache.drainStatus.Load())
 		require.Equal(t, uint64(0), c.cache.writeBuffer.Size())
