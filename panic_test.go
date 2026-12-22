@@ -1914,3 +1914,38 @@ func TestCache_GoexitInStatsRecorderStillUpdatesThePolicies(t *testing.T) {
 		})
 	}
 }
+
+// errors.Is calls the loader error's Is method before the call's waiters are woken.
+type panickingIsError struct{}
+
+func (panickingIsError) Error() string { return "load error" }
+func (panickingIsError) Is(error) bool { panic("Is failed") }
+
+func TestGet_PanicClassifyingLoadError(t *testing.T) {
+	t.Parallel()
+	c := Must(&Options[int, int]{})
+	require.Panics(t, func() {
+		_, _ = c.Get(t.Context(), 1, LoaderFunc[int, int](func(context.Context, int) (int, error) { return 0, panickingIsError{} }))
+	})
+	require.Nil(t, c.cache.singleflight.getCall(1))
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	got, err := c.Get(ctx, 1, LoaderFunc[int, int](func(context.Context, int) (int, error) { return 42, nil }))
+	require.NoError(t, err)
+	require.Equal(t, 42, got)
+}
+
+func TestRefresh_PanicIsNotAnAbsentKey(t *testing.T) {
+	t.Parallel()
+	c := Must(&Options[int, int]{
+		RefreshCalculator: RefreshWriting[int, int](time.Hour),
+		Executor:          func(f func()) { f() },
+		Logger:            &recordingLogger{},
+	})
+	c.Set(1, 42)
+	result := <-c.Refresh(t.Context(), 1, LoaderFunc[int, int](func(context.Context, int) (int, error) { panic(ErrNotFound) }))
+	require.Error(t, result.Err)
+	got, ok := c.GetIfPresent(1)
+	require.True(t, ok)
+	require.Equal(t, 42, got)
+}

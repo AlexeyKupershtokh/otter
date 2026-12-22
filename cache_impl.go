@@ -1464,12 +1464,13 @@ func (c *cache[K, V]) wrapLoad(fn func() error) (err error) {
 	}()
 
 	err = fn()
-	completed = true
 
 	var pe *panicError
 	if errors.As(err, &pe) {
 		panic(pe)
 	}
+	// A panic must not send the stats recorder back through the error that caused it.
+	completed = true
 
 	return err
 }
