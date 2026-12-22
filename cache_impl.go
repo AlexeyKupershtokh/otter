@@ -792,6 +792,7 @@ func (c *cache[K, V]) refreshKey(
 	if !c.withRefresh {
 		return nil
 	}
+	c.singleflight.init()
 
 	var ch chan RefreshResult[K, V]
 	if isManual {
@@ -892,8 +893,6 @@ func (c *cache[K, V]) refreshTask(ctx context.Context, cl *call[K, V], loader Lo
 // for an RPC may wait for a similar call that requests a long timeout, or a call by an
 // unprivileged user may return a resource accessible only to a privileged user making a similar call.
 func (c *cache[K, V]) Get(ctx context.Context, key K, loader Loader[K, V]) (V, error) {
-	c.singleflight.init()
-
 	nowNano := c.clock.NowNano()
 	// The value is read before the refresh starts: the node may be updated in place by then
 	// (with a synchronous executor, by the refresh itself).
@@ -918,6 +917,7 @@ func (c *cache[K, V]) Get(ctx context.Context, key K, loader Loader[K, V]) (V, e
 		if err := ctx.Err(); err != nil {
 			return zeroValue[V](), err
 		}
+		c.singleflight.init()
 		value, retry, err := c.loadOrJoin(ctx, key, loader, nowNano)
 		if !retry {
 			return value, err
@@ -1110,6 +1110,7 @@ func (c *cache[K, V]) bulkRefreshKeys(
 		return ch
 	}
 
+	c.singleflight.init()
 	// Registered before the task is submitted, with the clock read before, as in refreshKey.
 	if !isManual {
 		// as in refreshKey
@@ -1284,8 +1285,6 @@ func joinedResult[K comparable, V any](cl *call[K, V]) RefreshResult[K, V] {
 // for an RPC may wait for a similar call that requests a long timeout, or a call by an
 // unprivileged user may return a resource accessible only to a privileged user making a similar call.
 func (c *cache[K, V]) BulkGet(ctx context.Context, keys []K, bulkLoader BulkLoader[K, V]) (map[K]V, error) {
-	c.singleflight.init()
-
 	nowNano := c.clock.NowNano()
 	result := make(map[K]V, len(keys))
 	var (
@@ -1330,6 +1329,7 @@ func (c *cache[K, V]) BulkGet(ctx context.Context, keys []K, bulkLoader BulkLoad
 			return result, err
 		}
 		var err error
+		c.singleflight.init()
 		misses, errsFromCalls, err = c.bulkLoadOrJoin(ctx, misses, bulkLoader, result, errsFromCalls)
 		if err != nil {
 			return result, err
@@ -1511,12 +1511,6 @@ func (c *cache[K, V]) wrapRefresh(fn func() error) (err error) {
 // for an RPC may wait for a similar call that requests a long timeout, or a call by an
 // unprivileged user may return a resource accessible only to a privileged user making a similar call.
 func (c *cache[K, V]) Refresh(ctx context.Context, key K, loader Loader[K, V]) <-chan RefreshResult[K, V] {
-	if !c.withRefresh {
-		return nil
-	}
-
-	c.singleflight.init()
-
 	return c.refreshKey(ctx, key, loader, true)
 }
 
@@ -1543,8 +1537,6 @@ func (c *cache[K, V]) BulkRefresh(ctx context.Context, keys []K, bulkLoader Bulk
 	if !c.withRefresh {
 		return nil
 	}
-
-	c.singleflight.init()
 
 	uniq := make(map[K]struct{}, len(keys))
 	toRefresh := make([]K, 0, len(keys))
