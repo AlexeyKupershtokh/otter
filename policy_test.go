@@ -364,6 +364,42 @@ func TestPolicy_UpdateAboveTheMaximum(t *testing.T) {
 	}
 }
 
+func TestPolicy_AdmissionTracksTheCurrentVictim(t *testing.T) {
+	t.Parallel()
+
+	nm := node.NewManager[int, int](node.Config{WithWeight: true})
+	p := newTestPolicy(nm, 2, removeAll)
+	p.sketch.ensureCapacity(128)
+	// Use different sketch blocks so collisions cannot change the decisions.
+	var entries []node.Node
+	used := make(map[uint64]bool)
+	for key := 0; len(entries) < 5; key++ {
+		block := p.sketch.hash(key) & p.sketch.blockMask
+		if used[block] {
+			continue
+		}
+		used[block] = true
+		n := nm.Create(key, key, 0, 0, 1)
+		p.add(n)
+		entries = append(entries, n)
+	}
+	for _, n := range entries[:2] {
+		p.window.Delete(n)
+		p.windowWeightedSize--
+		n.MakeMainProbation()
+		p.probation.PushBack(n)
+	}
+	// The first victim (3) beats the first candidate (1), then loses to the
+	// second (4). The last candidate (2) must face the new victim (1).
+	for i, freq := range []int{3, 1, 1, 4, 2} {
+		for j := 1; j < freq; j++ {
+			p.sketch.increment(p.keyOf(entries[i]))
+		}
+	}
+	p.evictFromMain(nil)
+	requireAccounted(t, p, entries[3], entries[4])
+}
+
 // Entries of zero weight are never victims: they free nothing. A probation queue that holds only
 // such entries, which decreaseWindow can move there or a writer can reweigh in place, leaves the
 // candidates without a victim, and the candidates are evicted instead.

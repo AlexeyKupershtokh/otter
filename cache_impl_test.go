@@ -665,13 +665,16 @@ func TestCache_Eviction(t *testing.T) {
 		candidate := 0
 		victim := 1
 
-		require.False(t, e.admit(candidate, victim))
+		admit := func() bool {
+			return e.admit(e.sketch.frequency(candidate), e.sketch.frequency(victim))
+		}
+		require.False(t, admit())
 		e.sketch.increment(candidate)
-		require.True(t, e.admit(candidate, victim))
+		require.True(t, admit())
 
 		for i := 0; i < 15; i++ {
 			e.sketch.increment(victim)
-			require.False(t, e.admit(candidate, victim))
+			require.False(t, admit())
 		}
 
 		for e.sketch.frequency(candidate) < admitHashdosThreshold {
@@ -687,7 +690,7 @@ func TestCache_Eviction(t *testing.T) {
 			return c
 		}
 		for i := 0; i < 1000; i++ {
-			if e.admit(candidate, victim) {
+			if admit() {
 				allow++
 			} else {
 				rejected++
