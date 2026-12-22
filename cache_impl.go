@@ -24,6 +24,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 	"weak"
 
 	"github.com/maypok86/otter/v2/internal/deque/queue"
@@ -1973,15 +1974,15 @@ func (c *cache[K, V]) InvalidateAll() {
 	// Writers that ran while the lock was held could not take it, and left a drain required.
 	c.rescheduleCleanUpIfIncomplete()
 
-	for _, n := range nodes {
-		c.Invalidate(c.nodeManager.Key(n))
+	for _, ptr := range nodes {
+		c.Invalidate(c.nodeManager.Key(c.nodeManager.FromPointer(ptr)))
 	}
 }
 
 // invalidateAllLocked discards entries under evictionMutex while the write buffer has room, and
 // returns the rest to be invalidated one by one, together with the keys whose node was replaced
 // after the snapshot.
-func (c *cache[K, V]) invalidateAllLocked() []node.Node {
+func (c *cache[K, V]) invalidateAllLocked() []unsafe.Pointer {
 	c.evictionMutex.Lock()
 	defer c.evictionMutex.Unlock()
 
@@ -1997,23 +1998,24 @@ func (c *cache[K, V]) invalidateAllLocked() []node.Node {
 			c.runTask(t)
 		}
 	}
-	// Discard all entries, falling back to one-by-one to avoid excessive lock hold times
-	nodes := make([]node.Node, 0, c.EstimatedSize())
+	// All nodes share the cache's kind, so one GC-visible pointer per entry suffices for the snapshot.
+	nodes := make([]unsafe.Pointer, 0, c.EstimatedSize())
 	threshold := uint64(maxWriteBufferSize / 2)
 	c.hashmap.Range(func(n node.Node) bool {
-		nodes = append(nodes, n)
+		nodes = append(nodes, node.PointerOf(n))
 		return true
 	})
 	nowNano := c.clock.NowNano()
-	var replaced []node.Node
+	var replaced []unsafe.Pointer
 	for len(nodes) > 0 && c.writeBuffer.Size() < threshold {
-		n := nodes[len(nodes)-1]
+		ptr := nodes[len(nodes)-1]
 		nodes = nodes[:len(nodes)-1]
+		n := c.nodeManager.FromPointer(ptr)
 		if !c.deleteNode(n, nowNano) && c.hashmap.Get(c.nodeManager.Key(n)) != nil {
 			// The key's node was replaced after the snapshot, e.g. by a reload that completed in
 			// the meantime. The new node's insertion may still be in the write buffer, so it is
 			// not removed here under the lock: the key is invalidated with the rest.
-			replaced = append(replaced, n)
+			replaced = append(replaced, ptr)
 		}
 	}
 	return append(nodes, replaced...)
