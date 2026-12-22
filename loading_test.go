@@ -3766,7 +3766,7 @@ func TestCache_ReadDuringInvalidateStartsNoRefresh(t *testing.T) {
 
 		c.Set(1, 1)
 		c.Invalidate(1)
-		require.Nil(t, c.cache.singleflight.getCall(1), "bulk=%v", bulk)
+		require.False(t, c.cache.singleflight.isInitialized.Load(), "bulk=%v", bulk)
 		require.Zero(t, tl.calls.Load()+tbl.calls.Load(), "bulk=%v", bulk)
 	}
 }
@@ -4795,4 +4795,24 @@ func TestCache_GetJoinsQueuedRefreshOfAbsentKey(t *testing.T) {
 	require.Equal(t, 10, w.value)
 	require.Equal(t, uint64(1), tl.loads.Load())
 	runQueue()
+}
+
+func TestGet_HitsDoNotAllocateCallTable(t *testing.T) {
+	t.Parallel()
+	c := Must(&Options[int, int]{RefreshCalculator: RefreshWriting[int, int](time.Hour)})
+	c.Set(1, 42)
+	load := LoaderFunc[int, int](func(context.Context, int) (int, error) { return 7, nil })
+	bulk := BulkLoaderFunc[int, int](func(context.Context, []int) (map[int]int, error) { return map[int]int{2: 7}, nil })
+	v, err := c.Get(t.Context(), 1, load)
+	require.NoError(t, err)
+	require.Equal(t, 42, v)
+	require.False(t, c.cache.singleflight.isInitialized.Load())
+	values, err := c.BulkGet(t.Context(), []int{1, 1}, bulk)
+	require.NoError(t, err)
+	require.Equal(t, map[int]int{1: 42}, values)
+	require.False(t, c.cache.singleflight.isInitialized.Load())
+	values, err = c.BulkGet(t.Context(), []int{1, 2}, bulk)
+	require.NoError(t, err)
+	require.Equal(t, map[int]int{1: 42, 2: 7}, values)
+	require.True(t, c.cache.singleflight.isInitialized.Load())
 }
