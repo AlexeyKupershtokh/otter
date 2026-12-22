@@ -45,6 +45,8 @@ func LoadCacheFromFile[K comparable, V any](c *Cache[K, V], filePath string) err
 // The data is decoded with [encoding/gob], so the keys and values have the limits of gob: unexported
 // struct fields are not restored. The saved expiration and refresh times are absolute, so both
 // caches' clocks must count from the same point, as the default clock does (Unix time).
+// A weight-bounded cache reads through EOF even when full, because later entries can
+// have zero weight in the destination.
 func LoadCacheFrom[K comparable, V any](c *Cache[K, V], r io.Reader) error {
 	dec := gob.NewDecoder(r)
 
@@ -60,7 +62,8 @@ func LoadCacheFrom[K comparable, V any](c *Cache[K, V], r io.Reader) error {
 	maximum := c.GetMaximum()
 	savedSize, size := uint64(0), uint64(0)
 	var warm []warmKey[K]
-	for size < maximum {
+	// A weighted cache can still admit entries of weight zero after it fills up.
+	for size < maximum || c.cache.isWeighted {
 		var entry Entry[K, V]
 		if err := dec.Decode(&entry); err != nil {
 			if errors.Is(err, io.EOF) {
@@ -74,7 +77,20 @@ func LoadCacheFrom[K comparable, V any](c *Cache[K, V], r io.Reader) error {
 		if c.cache.withExpiration && entry.ExpiresAtNano <= nowNano {
 			continue
 		}
-		c.Set(entry.Key, entry.Value)
+		if size >= maximum {
+			// The destination's weigher may disagree with the saved weight. Make
+			// the decision under the bucket lock, as for an ordinary write.
+			m := c.cache.mutate(entry.Key, fromCaller, func(previous[K, V]) (mutationOp, V) {
+				return opWriteIfWeightless, entry.Value
+			})
+			if m.op == opKeep {
+				continue
+			}
+			c.cache.publish(m)
+		} else {
+			c.Set(entry.Key, entry.Value)
+			size += uint64(c.cache.weigher(entry.Key, entry.Value))
+		}
 		if c.cache.withExpiration && entry.ExpiresAtNano != unreachableExpiresAt {
 			c.cache.setExpiresAt(entry.Key, func(int64) int64 { return entry.ExpiresAtNano })
 		}
@@ -82,7 +98,6 @@ func LoadCacheFrom[K comparable, V any](c *Cache[K, V], r io.Reader) error {
 			c.cache.setRefreshableAt(entry.Key, func(int64) int64 { return entry.RefreshableAtNano })
 		}
 		savedSize += uint64(entry.Weight)
-		size += uint64(c.cache.weigher(entry.Key, entry.Value))
 
 		// only a cache with an eviction policy has anything to warm up
 		if !c.cache.withEviction {
@@ -232,7 +247,12 @@ func SaveCacheTo[K comparable, V any](c *Cache[K, V], w io.Writer) error {
 	size := uint64(0)
 	for entry := range c.Hottest() {
 		if size >= maximum {
-			break
+			if !c.cache.isWeighted {
+				break
+			}
+			if entry.Weight != 0 {
+				continue
+			}
 		}
 
 		if err := enc.Encode(entry); err != nil {

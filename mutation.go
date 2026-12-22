@@ -54,6 +54,8 @@ const (
 	opKeep mutationOp = iota
 	// opWrite writes a value, over the current entry if there is one.
 	opWrite
+	// opWriteIfWeightless restores a snapshot entry after the weight budget is spent.
+	opWriteIfWeightless
 	// opInvalidate removes the current entry, if there is one.
 	opInvalidate
 	// opRemoveExpired removes the current entry, which has expired, as the timer wheel would:
@@ -137,9 +139,17 @@ func (c *cache[K, V]) mutate(
 		var value V
 		m.op, value = decide(m.previous)
 		switch m.op {
-		case opWrite:
+		case opWrite, opWriteIfWeightless:
+			weight := c.weigher(key, value)
+			if m.op == opWriteIfWeightless {
+				if weight != 0 {
+					m.op = opKeep
+					return current
+				}
+				m.op = opWrite
+			}
 			var n node.Node
-			n, m.writeResult = c.atomicSet(key, value, m.previous, from)
+			n, m.writeResult = c.atomicSet(key, value, weight, m.previous, from)
 			return n
 		case opInvalidate:
 			if from == fromCaller {
@@ -257,13 +267,13 @@ func (c *cache[K, V]) afterWritePolicies(m mutation[K, V]) {
 func (c *cache[K, V]) atomicSet(
 	key K,
 	value V,
+	weight uint32,
 	prev previous[K, V],
 	from origin,
 ) (node.Node, writeResult) {
 	old, live, nowNano, oldValue := prev.node, prev.live, prev.nowNano, prev.value
 	// The user's weigher and calculators run before anything is changed: if one of them panics,
 	// the write is not applied and the panic reaches the caller.
-	weight := c.weigher(key, value)
 	kind := newWriteKind(live, from == fromRefresh)
 	base := &prev
 	if kind == createWrite {

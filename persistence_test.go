@@ -440,3 +440,64 @@ func TestSaveCacheToFile_Errors(t *testing.T) {
 		require.ErrorContains(t, err, "otter: create file")
 	})
 }
+
+// The hot entry fills the budget. A colder entry of weight zero still fits.
+func TestSaveLoad_ZeroWeightAfterFull(t *testing.T) {
+	t.Parallel()
+	weight := func(_ int, v int) uint32 {
+		if v == 0 {
+			return 0
+		}
+		return 1
+	}
+	for _, tc := range []struct {
+		name                string
+		source, destination uint64
+	}{
+		{"save", 1, 2}, {"load", 2, 1}, {"both", 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			newCache := func(maximum uint64) *Cache[int, int] {
+				return Must(&Options[int, int]{MaximumWeight: maximum, Weigher: weight, Executor: func(f func()) { f() }})
+			}
+			src := newCache(tc.source)
+			src.Set(1, 0)
+			src.Set(2, 1)
+			var buf bytes.Buffer
+			require.NoError(t, SaveCacheTo(src, &buf))
+			dst := newCache(tc.destination)
+			require.NoError(t, LoadCacheFrom(dst, &buf))
+			for k, want := range map[int]int{1: 0, 2: 1} {
+				v, ok := dst.GetIfPresent(k)
+				require.True(t, ok, "key %d", k)
+				require.Equal(t, want, v)
+			}
+			require.Equal(t, uint64(1), dst.WeightedSize())
+		})
+	}
+}
+
+func TestLoadCacheFrom_ZeroWeightInDestination(t *testing.T) {
+	t.Parallel()
+	src := Must(&Options[int, int]{MaximumSize: 100, Executor: func(f func()) { f() }})
+	for i := range 4 {
+		src.Set(i, i)
+	}
+	var keys []int
+	for e := range src.Hottest() {
+		keys = append(keys, e.Key)
+	}
+	var buf bytes.Buffer
+	require.NoError(t, SaveCacheTo(src, &buf))
+	dst := Must(&Options[int, int]{MaximumWeight: 1, Weigher: func(key, value int) uint32 {
+		if key == keys[3] {
+			return 0
+		}
+		return 1
+	}, Executor: func(f func()) { f() }})
+	require.NoError(t, LoadCacheFrom(dst, &buf))
+	for i, k := range keys {
+		_, ok := dst.GetIfPresent(k)
+		require.Equal(t, i == 0 || i == 3, ok, "key %d", k)
+	}
+}
