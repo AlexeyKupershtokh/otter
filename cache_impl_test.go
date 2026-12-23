@@ -1009,11 +1009,9 @@ func TestCache_CornerCases(t *testing.T) {
 	t.Run("invalidTask", func(t *testing.T) {
 		t.Parallel()
 
-		c := &Cache[int, int]{
-			cache: &cache[int, int]{},
-		}
+		c := Must(&Options[int, int]{MaximumSize: 10})
 
-		require.Panics(t, func() {
+		require.PanicsWithValue(t, "Invalid task type: 0", func() {
 			c.cache.runTask(&task{
 				writeReason: unknownReason,
 			})
@@ -2088,4 +2086,66 @@ func testReadExtendsDeadline[V any](t *testing.T, v V) {
 	entry, ok := c.GetEntryQuietly(1)
 	require.True(t, ok)
 	require.Equal(t, time.Minute, entry.ExpiresAfter(), "the read did not extend the deadline")
+}
+
+func TestCache_ReplayBufferedReplacement(t *testing.T) {
+	t.Parallel()
+
+	// A string starts inline. Its first update replaces the node with a boxed
+	// one before maintenance has seen either node.
+	c := Must(&Options[int, string]{
+		MaximumSize: 10,
+		Executor:    func(func()) {},
+	})
+	c.Set(1, "old")
+	c.Set(1, "new")
+	c.Set(2, "removed")
+	c.Invalidate(2)
+	runtime.GC()
+	c.CleanUp()
+
+	value, ok := c.GetIfPresent(1)
+	require.True(t, ok)
+	require.Equal(t, "new", value)
+	require.Equal(t, 1, c.EstimatedSize())
+	validateCache(t, c)
+}
+
+// GetIfPresent never starts a refresh. Only expiration needs the current time.
+func TestGetIfPresent_ClockOnlyForExpiration(t *testing.T) {
+	t.Parallel()
+	for _, expiry := range []bool{false, true} {
+		t.Run(fmt.Sprintf("expiry=%t", expiry), func(t *testing.T) {
+			t.Parallel()
+
+			clock := &countingClock{nonTickingClock: newNonTickingClock()}
+			opts := &Options[int, int]{
+				Clock:             clock,
+				RefreshCalculator: RefreshWriting[int, int](time.Second),
+				Executor:          func(f func()) { f() },
+			}
+			if expiry {
+				opts.ExpiryCalculator = ExpiryWriting[int, int](2 * time.Second)
+			}
+			c := Must(opts)
+			defer c.StopAllGoroutines()
+			c.Set(1, 42)
+			clock.Sleep(time.Second)
+			before := clock.calls.Load()
+			v, ok := c.GetIfPresent(1)
+			require.True(t, ok)
+			require.Equal(t, 42, v)
+			v, ok = c.GetIfPresent(2)
+			require.False(t, ok)
+			require.Zero(t, v)
+			if !expiry {
+				require.Equal(t, before, clock.calls.Load())
+				return
+			}
+			clock.Sleep(time.Second)
+			v, ok = c.GetIfPresent(1)
+			require.False(t, ok)
+			require.Zero(t, v)
+		})
+	}
 }

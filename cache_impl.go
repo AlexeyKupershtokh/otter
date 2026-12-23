@@ -309,13 +309,28 @@ func (c *cache[K, V]) has(key K) bool {
 
 // GetIfPresent returns the value associated with the key in this cache.
 func (c *cache[K, V]) GetIfPresent(key K) (V, bool) {
-	nowNano := c.clock.NowNano()
-	n, value := c.getNode(key, nowNano)
+	// A plain lookup never starts a refresh. Without expiration it needs
+	// neither the clock nor the node's expiration and read-expiry checks.
+	if c.withExpiration {
+		n, value := c.getNode(key, c.clock.NowNano())
+		return value, n != nil
+	}
+	n := c.hashmap.Get(key)
 	if n == nil {
+		c.onLookupMiss()
 		return zeroValue[V](), false
 	}
-
+	value := c.nodeManager.Value(n)
+	c.afterRead(n, true)
 	return value, true
+}
+
+// onLookupMiss also resumes maintenance if an earlier drain left work behind.
+func (c *cache[K, V]) onLookupMiss() {
+	c.stats.RecordMisses(1)
+	if c.drainStatus.Load() == required {
+		c.scheduleDrainBuffers()
+	}
 }
 
 // getNode returns the node associated with the key in this cache, and its value. The value is
@@ -324,10 +339,7 @@ func (c *cache[K, V]) GetIfPresent(key K) (V, bool) {
 func (c *cache[K, V]) getNode(key K, nowNano int64) (n node.Node, value V) {
 	n = c.hashmap.Get(key)
 	if n == nil {
-		c.stats.RecordMisses(1)
-		if c.drainStatus.Load() == required {
-			c.scheduleDrainBuffers()
-		}
+		c.onLookupMiss()
 		return nil, value
 	}
 	if n.HasExpired(nowNano) {
@@ -1674,11 +1686,20 @@ func (c *cache[K, V]) afterDelete(deleted node.Node, cause DeletionCause, alread
 
 // afterDeletePolicies hands a removal to the policies.
 func (c *cache[K, V]) afterDeletePolicies(deleted node.Node, alreadyLocked bool) {
-	t := newTask(deleted, nil, deleteReason)
 	if alreadyLocked {
-		c.runTask(t)
-	} else {
-		c.afterWriteTask(t)
+		c.removeFromPolicies(deleted)
+		return
+	}
+	c.afterWriteTask(newTask(deleted, nil, deleteReason))
+}
+
+// removeFromPolicies runs under evictionMutex, either directly in InvalidateAll or on task replay.
+func (c *cache[K, V]) removeFromPolicies(n node.Node) {
+	if c.withExpiration {
+		c.timerWheel.Unschedule(n)
+	}
+	if c.withEviction {
+		c.evictionPolicy.makeDead(n)
 	}
 }
 
@@ -2249,7 +2270,7 @@ func (c *cache[K, V]) runTask(t *task) {
 		return
 	}
 
-	n := t.node()
+	n := c.nodeManager.FromPointer(t.n)
 	switch t.writeReason {
 	case addReason:
 		if c.withExpiration {
@@ -2259,7 +2280,7 @@ func (c *cache[K, V]) runTask(t *task) {
 			c.evictionPolicy.add(n)
 		}
 	case updateReason:
-		old := t.oldNode()
+		old := c.nodeManager.FromPointer(t.old)
 		if c.withExpiration {
 			c.timerWheel.Unschedule(old)
 			c.timerWheel.Schedule(n)
@@ -2277,12 +2298,7 @@ func (c *cache[K, V]) runTask(t *task) {
 			c.timerWheel.Schedule(n)
 		}
 	case deleteReason:
-		if c.withExpiration {
-			c.timerWheel.Unschedule(n)
-		}
-		if c.withEviction {
-			c.evictionPolicy.makeDead(n)
-		}
+		c.removeFromPolicies(n)
 	default:
 		panic(fmt.Sprintf("Invalid task type: %d", t.writeReason))
 	}
@@ -2322,8 +2338,8 @@ func (c *cache[K, V]) climb() {
 // which costs more than the allocation.
 func newTask(n, old node.Node, writeReason reason) *task {
 	return &task{
-		n:           n,
-		old:         old,
+		n:           node.PointerOf(n),
+		old:         node.PointerOf(old),
 		writeReason: writeReason,
 	}
 }
